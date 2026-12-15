@@ -1,0 +1,11 @@
+{
+  "name": "Kiran Holo",
+  "description": "An interactive 3D hologram AI companion that projects directly on your mobile or desktop screen and talks with you in real time in Gujarati, Hindi, and English.",
+  "requestFramePermissions": [
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
