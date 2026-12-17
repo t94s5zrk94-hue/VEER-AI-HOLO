@@ -584,6 +584,11 @@ async function startServer() {
   const app = express();
   const trustProxyHops = resolveTrustProxyHops();
   app.set('trust proxy', trustProxyHops > 0 ? trustProxyHops : false);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '15mb' }));
 
   const expensiveEndpoints = [
@@ -1118,6 +1123,9 @@ async function startServer() {
     );
     res.setHeader('Content-Length', String(record.buffer.length));
     res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (/^(text\/html|image\/svg\+xml)/i.test(record.meta.mimeType)) {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     return res.send(record.buffer);
   });
 
@@ -1134,6 +1142,9 @@ async function startServer() {
     );
     res.setHeader('Content-Length', String(record.buffer.length));
     res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (/^(text\/html|image\/svg\+xml)/i.test(record.meta.mimeType)) {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    }
     return res.send(record.buffer);
   });
 
