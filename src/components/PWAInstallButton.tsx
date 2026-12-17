@@ -14,6 +14,8 @@ import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 interface PWAInstallButtonProps {
   language: AppLanguage;
   paletteId: HologramPaletteId;
+  compact?: boolean;
+  fullWidthMenu?: boolean;
 }
 
 const COPY = {
@@ -85,6 +87,8 @@ const COPY = {
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   language,
   paletteId,
+  compact = false,
+  fullWidthMenu = false,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [modalOpen, setModalOpen] = useState(false);
@@ -122,11 +126,18 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
       <button
         type="button"
         onClick={() => void handleTrigger()}
-        className="min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-[#090e18]/92 border border-white/10 hover:border-white/25 text-xs font-medium text-slate-200 hover:text-white transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+        title={t.title}
+        className={
+          fullWidthMenu
+            ? 'w-full min-h-[40px] px-3 rounded-xl text-xs font-medium text-[#EAF4FF] hover:bg-[#38D9FF]/12 transition-colors flex items-center gap-2.5 whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-[#38D9FF]'
+            : 'min-h-[38px] px-2.5 sm:px-3 rounded-xl bg-[#0A1324]/78 backdrop-blur-md border border-[#38D9FF]/15 hover:border-[#38D9FF]/40 hover:bg-[#0F1D36]/85 text-xs font-medium text-[#EAF4FF]/90 hover:text-[#EAF4FF] transition-all duration-150 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#38D9FF]'
+        }
         aria-label={t.title}
       >
-        <Download className="w-3.5 h-3.5 shrink-0" style={{ color: palette.accentCss }} />
-        <span className="hidden sm:inline">{t.btn}</span>
+        <Download className="w-3.5 h-3.5 shrink-0 text-[#38D9FF]" />
+        <span className={compact ? 'hidden xl:inline' : fullWidthMenu ? 'inline' : 'hidden sm:inline'}>
+          {t.btn}
+        </span>
       </button>
 
       {modalOpen && (

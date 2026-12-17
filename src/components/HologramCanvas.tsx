@@ -38,6 +38,19 @@ const _stageBg = new THREE.Color(0x030508);
 const _pyramidBg = new THREE.Color(0x000000);
 const _gestureEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _gestureQuat = new THREE.Quaternion();
+const _raycaster = new THREE.Raycaster();
+const _pointerNdc = new THREE.Vector2();
+const _stageCenter = new THREE.Vector3(0, 0.08, 0);
+const _camForward = new THREE.Vector3();
+const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _dragPlane = new THREE.Plane();
+const _dragIntersect = new THREE.Vector3();
+const _dragWorldTarget = new THREE.Vector3();
+const _dragWorldSmooth = new THREE.Vector3(0, 0.08, 0);
+const _prevDragWorld = new THREE.Vector3(0, 0.08, 0);
+const _dragVelocity = new THREE.Vector3();
+const _ghostFlarePos = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
   try {
@@ -300,6 +313,59 @@ export const HologramCanvas: React.FC<HologramCanvasProps> = ({
     canvas.addEventListener('webglcontextlost', onContextLost);
     canvas.addEventListener('webglcontextrestored', onContextRestored);
 
+    // Interactive pointer-drag state for particle repulsion + lighting flares (zero OrbitControls interference)
+    let isDragging = false;
+    let activePointerId: number | null = null;
+    let pointerNdcX = 0;
+    let pointerNdcY = 0;
+    let pointerNeedsInitialSnap = false;
+    let dragEnergy = 0;
+    let dragSpeedSmooth = 0;
+    let dragAngle = 0;
+    let burstImpulse = 0;
+
+    const updatePointerNdc = (clientX: number, clientY: number) => {
+      const rect = canvas.getBoundingClientRect();
+      const rw = rect.width || width || 1;
+      const rh = rect.height || height || 1;
+      pointerNdcX = ((clientX - rect.left) / rw) * 2 - 1;
+      pointerNdcY = -((clientY - rect.top) / rh) * 2 + 1;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (propsRef.current.projectionMode === 'pyramid') return;
+      activePointerId = e.pointerId;
+      updatePointerNdc(e.clientX, e.clientY);
+      isDragging = true;
+      pointerNeedsInitialSnap = true;
+      burstImpulse = 1.0;
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!isDragging) return;
+      if (activePointerId !== null && e.pointerId !== activePointerId) return;
+      if (propsRef.current.projectionMode === 'pyramid') {
+        isDragging = false;
+        activePointerId = null;
+        return;
+      }
+      updatePointerNdc(e.clientX, e.clientY);
+    };
+
+    const onPointerEnd = (e: PointerEvent) => {
+      if (e.type !== 'pointerleave' && activePointerId !== null && e.pointerId !== activePointerId) {
+        return;
+      }
+      isDragging = false;
+      activePointerId = null;
+    };
+
+    canvas.addEventListener('pointerdown', onPointerDown, { passive: true });
+    canvas.addEventListener('pointermove', onPointerMove, { passive: true });
+    canvas.addEventListener('pointerup', onPointerEnd, { passive: true });
+    canvas.addEventListener('pointercancel', onPointerEnd, { passive: true });
+    canvas.addEventListener('pointerleave', onPointerEnd, { passive: true });
+
     let frameId = 0;
     let disposed = false;
     let lastTime = performance.now();
@@ -444,7 +510,14 @@ export const HologramCanvas: React.FC<HologramCanvasProps> = ({
         uCore.lerp(_targetCore, colorLerp);
 
         (world.beamMaterial.uniforms.uColor.value as THREE.Color).copy(uColor);
+        (world.beamMaterial.uniforms.uCoreColor.value as THREE.Color).copy(uCore);
         (world.pointsMaterial.uniforms.uColor.value as THREE.Color).copy(uColor);
+        (world.pointsMaterial.uniforms.uCoreColor.value as THREE.Color).copy(uCore);
+        (world.primaryFlareMat.uniforms.uColor.value as THREE.Color).copy(uColor);
+        (world.primaryFlareMat.uniforms.uCoreColor.value as THREE.Color).copy(uCore);
+        (world.ghostFlareMat.uniforms.uColor.value as THREE.Color).copy(uColor);
+        (world.ghostFlareMat.uniforms.uCoreColor.value as THREE.Color).copy(uCore);
+        world.flarePointLight.color.copy(uCore);
         (world.photoMaterial.uniforms.uColor.value as THREE.Color).copy(uColor);
         (world.photoMaterial.uniforms.uCoreColor.value as THREE.Color).copy(uCore);
         world.wireMaterial.color.copy(uColor);
@@ -632,6 +705,249 @@ export const HologramCanvas: React.FC<HologramCanvasProps> = ({
         world.beamMaterial.uniforms.uAudioLevel.value = smoothAudio;
         world.pointsMaterial.uniforms.uTime.value = elapsed;
         world.pointsMaterial.uniforms.uAudioLevel.value = smoothAudio;
+
+        // =====================================================================
+        // INTERACTIVE MOUSE-DRAG PARTICLE REPULSION & STAGE LIGHTING FLARE
+        // =====================================================================
+        if (activeProjection === 'pyramid') {
+          isDragging = false;
+          activePointerId = null;
+          dragEnergy = 0;
+          dragSpeedSmooth = 0;
+          burstImpulse = 0;
+        } else {
+          stageCamera.getWorldDirection(_camForward);
+          _dragPlane.setFromNormalAndCoplanarPoint(_camForward, _stageCenter);
+
+          if (isDragging) {
+            _pointerNdc.set(pointerNdcX, pointerNdcY);
+            _raycaster.setFromCamera(_pointerNdc, stageCamera);
+            if (_raycaster.ray.intersectPlane(_dragPlane, _dragIntersect)) {
+              _dragWorldTarget.copy(_dragIntersect);
+              _dragWorldTarget.y = THREE.MathUtils.clamp(_dragWorldTarget.y, -1.2, 1.55);
+              const radialSq =
+                _dragWorldTarget.x * _dragWorldTarget.x +
+                _dragWorldTarget.z * _dragWorldTarget.z;
+              const maxRadius = 2.9;
+              if (radialSq > maxRadius * maxRadius) {
+                const invLen = maxRadius / Math.sqrt(radialSq);
+                _dragWorldTarget.x *= invLen;
+                _dragWorldTarget.z *= invLen;
+              }
+
+              if (pointerNeedsInitialSnap) {
+                _dragWorldSmooth.copy(_dragWorldTarget);
+                _prevDragWorld.copy(_dragWorldTarget);
+                pointerNeedsInitialSnap = false;
+              } else {
+                _prevDragWorld.copy(_dragWorldSmooth);
+                const followLerp = 1 - Math.exp(-26 * delta);
+                _dragWorldSmooth.lerp(_dragWorldTarget, followLerp);
+              }
+
+              const invDt = 1 / Math.max(delta, 0.008);
+              _dragVelocity
+                .subVectors(_dragWorldSmooth, _prevDragWorld)
+                .multiplyScalar(invDt);
+
+              _camRight.setFromMatrixColumn(stageCamera.matrixWorld, 0);
+              _camUp.setFromMatrixColumn(stageCamera.matrixWorld, 1);
+              const vxScreen = _dragVelocity.dot(_camRight);
+              const vyScreen = _dragVelocity.dot(_camUp);
+              const screenSpeed = Math.hypot(vxScreen, vyScreen);
+              const instSpeed = Math.min(1.6, screenSpeed * 0.14);
+              dragSpeedSmooth = THREE.MathUtils.damp(dragSpeedSmooth, instSpeed, 14, delta);
+
+              if (screenSpeed > 0.25) {
+                const targetAngle = Math.atan2(vyScreen, vxScreen);
+                let angleDiff = targetAngle - dragAngle;
+                while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+                while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+                dragAngle += angleDiff * (1 - Math.exp(-14 * delta));
+              }
+            }
+          } else {
+            _dragVelocity.multiplyScalar(Math.exp(-10 * delta));
+            dragSpeedSmooth = THREE.MathUtils.damp(dragSpeedSmooth, 0, 9, delta);
+          }
+
+          const targetEnergy = isDragging
+            ? Math.min(1.35, 0.72 + dragSpeedSmooth * 0.45 + burstImpulse * 0.38)
+            : 0;
+          dragEnergy = THREE.MathUtils.damp(
+            dragEnergy,
+            targetEnergy,
+            isDragging ? 18 : 5.5,
+            delta,
+          );
+          burstImpulse *= Math.exp(-7.5 * delta);
+        }
+
+        // Simulate 340 rising holographic light motes with spring-return + drag repulsion
+        const {
+          count: particleCount,
+          baseAngle,
+          baseRadius,
+          phase: particlePhase,
+          speedMul,
+          offset: pOffset,
+          velocity: pVelocity,
+          heat: pHeat,
+          positions: pPositions,
+          positionAttr,
+          heatAttr,
+        } = world.particleState;
+
+        const dragPhysicsActive = activeProjection !== 'pyramid' && dragEnergy > 0.008;
+        const repulseRadius = 1.18 + dragSpeedSmooth * 0.35;
+        const repulseRadiusSq = repulseRadius * repulseRadius;
+        const repulseStrength =
+          (5.4 + burstImpulse * 7.8 + dragSpeedSmooth * 4.6) * dragEnergy;
+        const swirlStrength = (2.8 + dragSpeedSmooth * 3.5) * dragEnergy;
+        const springK = 14.5;
+        const dampFactor = Math.exp(-5.4 * delta);
+        const heatDecay = Math.exp(-2.8 * delta);
+
+        const fx = _dragWorldSmooth.x;
+        const fy = _dragWorldSmooth.y;
+        const fz = _dragWorldSmooth.z;
+        const vxDrag = _dragVelocity.x;
+        const vyDrag = _dragVelocity.y;
+        const vzDrag = _dragVelocity.z;
+        const camFx = _camForward.x;
+        const camFy = _camForward.y;
+        const camFz = _camForward.z;
+
+        for (let i = 0; i < particleCount; i++) {
+          const i3 = i * 3;
+          const p = (particlePhase[i] + elapsed * 0.068 * speedMul[i]) % 1.0;
+          const by = -1.25 + p * 2.75;
+          const swayAngle = baseAngle[i] + elapsed * 0.24 * speedMul[i] + p * 1.4;
+          const rPulse =
+            baseRadius[i] *
+            (1.0 + smoothAudio * 0.24 * Math.sin(elapsed * 3.2 + p * 6.28318));
+          const bx = Math.cos(swayAngle) * rPulse;
+          const bz = Math.sin(swayAngle) * rPulse;
+
+          let ox = pOffset[i3];
+          let oy = pOffset[i3 + 1];
+          let oz = pOffset[i3 + 2];
+          let pvx = pVelocity[i3];
+          let pvy = pVelocity[i3 + 1];
+          let pvz = pVelocity[i3 + 2];
+
+          if (dragPhysicsActive) {
+            const dx = bx + ox - fx;
+            const dy = by + oy - fy;
+            const dz = bz + oz - fz;
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < repulseRadiusSq) {
+              const dist = Math.sqrt(distSq) + 0.0001;
+              const falloff = 1.0 - dist / repulseRadius;
+              const falloff2 = falloff * falloff;
+              const invDist = 1.0 / dist;
+              const nx = dx * invDist;
+              const ny = dy * invDist;
+              const nz = dz * invDist;
+
+              const push = repulseStrength * falloff2 * delta;
+              pvx += nx * push;
+              pvy += ny * push;
+              pvz += nz * push;
+
+              // Tangential swirl around camera view axis + subtle drag wake
+              const tx = camFy * nz - camFz * ny;
+              const ty = camFz * nx - camFx * nz;
+              const tz = camFx * ny - camFy * nx;
+              const swirl = swirlStrength * falloff2 * delta;
+              const wake = 0.14 * falloff * delta;
+              pvx += tx * swirl + vxDrag * wake;
+              pvy += ty * swirl + vyDrag * wake;
+              pvz += tz * swirl + vzDrag * wake;
+
+              const targetHeat = Math.min(
+                1.0,
+                falloff * (0.68 + dragSpeedSmooth * 0.45 + burstImpulse * 0.35),
+              );
+              if (targetHeat > pHeat[i]) {
+                pHeat[i] = targetHeat;
+              }
+            }
+          }
+
+          pvx = (pvx - springK * ox * delta) * dampFactor;
+          pvy = (pvy - springK * oy * delta) * dampFactor;
+          pvz = (pvz - springK * oz * delta) * dampFactor;
+
+          ox += pvx * delta;
+          oy += pvy * delta;
+          oz += pvz * delta;
+
+          const dispSq = ox * ox + oy * oy + oz * oz;
+          if (dispSq > 4.84) {
+            const clampScale = 2.2 / Math.sqrt(dispSq);
+            ox *= clampScale;
+            oy *= clampScale;
+            oz *= clampScale;
+          }
+
+          pOffset[i3] = ox;
+          pOffset[i3 + 1] = oy;
+          pOffset[i3 + 2] = oz;
+          pVelocity[i3] = pvx;
+          pVelocity[i3 + 1] = pvy;
+          pVelocity[i3 + 2] = pvz;
+          pHeat[i] *= heatDecay;
+
+          pPositions[i3] = bx + ox;
+          pPositions[i3 + 1] = by + oy;
+          pPositions[i3 + 2] = bz + oz;
+        }
+
+        positionAttr.needsUpdate = true;
+        heatAttr.needsUpdate = true;
+
+        // Drive WebGL dynamic PointLight + optical drag flare + hologram proximity lighting
+        if (activeProjection !== 'pyramid' && dragEnergy > 0.004) {
+          world.flareGroup.visible = true;
+          world.flarePointLight.position.copy(_dragWorldSmooth);
+          world.flarePointLight.intensity =
+            dragEnergy * (2.6 + dragSpeedSmooth * 1.4 + burstImpulse * 1.2);
+
+          world.primaryFlareMesh.position.copy(_dragWorldSmooth);
+          world.primaryFlareMesh.quaternion.copy(stageCamera.quaternion);
+          world.primaryFlareMesh.scale.setScalar(
+            0.85 + dragEnergy * 0.55 + dragSpeedSmooth * 0.28 + burstImpulse * 0.25,
+          );
+
+          _ghostFlarePos.copy(_stageCenter).multiplyScalar(2).sub(_dragWorldSmooth);
+          _ghostFlarePos.lerp(_stageCenter, 0.35);
+          world.ghostFlareMesh.position.copy(_ghostFlarePos);
+          world.ghostFlareMesh.quaternion.copy(stageCamera.quaternion);
+          world.ghostFlareMesh.scale.setScalar(0.65 + dragEnergy * 0.45);
+
+          world.primaryFlareMat.uniforms.uTime.value = elapsed;
+          world.primaryFlareMat.uniforms.uIntensity.value = Math.min(1.0, dragEnergy);
+          world.primaryFlareMat.uniforms.uSpeed.value = dragSpeedSmooth;
+          world.primaryFlareMat.uniforms.uDragAngle.value = dragAngle;
+
+          world.ghostFlareMat.uniforms.uTime.value = elapsed;
+          world.ghostFlareMat.uniforms.uIntensity.value = Math.min(1.0, dragEnergy * 0.85);
+          world.ghostFlareMat.uniforms.uSpeed.value = dragSpeedSmooth;
+          world.ghostFlareMat.uniforms.uDragAngle.value = dragAngle;
+
+          (holoMaterial.uniforms.uFlarePos.value as THREE.Vector3).copy(_dragWorldSmooth);
+          holoMaterial.uniforms.uFlareIntensity.value = Math.min(1.0, dragEnergy);
+          (world.beamMaterial.uniforms.uFlarePos.value as THREE.Vector3).copy(_dragWorldSmooth);
+          world.beamMaterial.uniforms.uFlareIntensity.value = Math.min(1.0, dragEnergy);
+        } else {
+          world.flareGroup.visible = false;
+          world.flarePointLight.intensity = 0;
+          world.primaryFlareMat.uniforms.uIntensity.value = 0;
+          world.ghostFlareMat.uniforms.uIntensity.value = 0;
+          holoMaterial.uniforms.uFlareIntensity.value = 0;
+          world.beamMaterial.uniforms.uFlareIntensity.value = 0;
+        }
 
         // Toggle active form group (gracefully show aura if photo selected before upload)
         const showPhoto =
@@ -842,6 +1158,11 @@ export const HologramCanvas: React.FC<HologramCanvasProps> = ({
       resizeObserver.disconnect();
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerEnd);
+      canvas.removeEventListener('pointercancel', onPointerEnd);
+      canvas.removeEventListener('pointerleave', onPointerEnd);
       controls.dispose();
       envTarget.dispose();
       floorGeo.dispose();
@@ -877,7 +1198,10 @@ export const HologramCanvas: React.FC<HologramCanvasProps> = ({
   return (
     <div className="fixed inset-0 w-full h-full overflow-hidden bg-[#030508]">
       {/* Dedicated isolated WebGL canvas container */}
-      <div ref={containerRef} className="w-full h-full" />
+      <div
+        ref={containerRef}
+        className={`w-full h-full ${projectionMode === 'stage' ? 'cursor-grab active:cursor-grabbing' : ''}`}
+      />
 
       {/* Optional subtle physical pyramid placement crosshair (only in Pyramid 4x mode) */}
       {projectionMode === 'pyramid' && showPyramidGuide && (

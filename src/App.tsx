@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, Laptop, Loader2, MapPin, X } from 'lucide-react';
 import {
   AppLanguage,
   AssistantState,
@@ -32,32 +31,40 @@ import {
   VoiceName,
 } from './types';
 import { UI_STRINGS } from './i18n';
-import { HologramCanvas } from './components/HologramCanvas';
-import { ControlDock } from './components/ControlDock';
+import { HologramWorkspace } from './components/HologramWorkspace';
 import { ChatSheet } from './components/ChatSheet';
 import { ProjectModal } from './components/ProjectModal';
 import { stripMarkdownForSpeech } from './components/MarkdownMessage';
 import { MyVoiceModal } from './components/MyVoiceModal';
 import { KnowledgeHubModal } from './components/KnowledgeHubModal';
-import { VisualRenderer } from './components/VisualRenderer';
 import { VisualStudioModal } from './components/VisualStudioModal';
 import { FaceAlignModal } from './components/FaceAlignModal';
 import { FileStudioModal } from './components/FileStudioModal';
 import {
   FilePreviewModal,
-  GeneratedFileCard,
   triggerFileDownload,
 } from './components/GeneratedFileCard';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { CompanionPanelModal } from './components/CompanionPanelModal';
 import { HoloVoiceEngine } from './audio/voiceEngine';
 
 const FACE_RIG_VERSION = 2;
 
 const STORAGE_KEY = 'kiran_holo_prefs_v1';
+const THEME_STORAGE_KEY = 'evo_theme_v1';
 const THREADS_STORAGE_KEY = 'veer_chat_threads_v1';
 const PROJECTS_STORAGE_KEY = 'veer_projects_v1';
 const HOLO_PHOTO_STORAGE_KEY = 'veer_holo_photo_v1';
+
+function loadSavedTheme(): 'light' | 'dark' {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'dark';
+}
 
 interface SavedPrefs {
   language?: AppLanguage;
@@ -220,11 +227,12 @@ export default function App() {
   const [projectionMode, setProjectionMode] = useState<ProjectionMode>('stage');
   const [showPyramidGuide, setShowPyramidGuide] = useState<boolean>(true);
 
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => loadSavedTheme());
   const [assistantState, setAssistantState] = useState<AssistantState>('idle');
   const [isLiveActive, setIsLiveActive] = useState(false);
   const [controlsHidden, setControlsHidden] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(true);
   const [myVoiceOpen, setMyVoiceOpen] = useState(false);
   const [knowledgeHubOpen, setKnowledgeHubOpen] = useState(false);
   const [visualStudioOpen, setVisualStudioOpen] = useState(false);
@@ -341,9 +349,24 @@ export default function App() {
   const isConnectingRef = useRef(false);
   const userMutedRef = useRef(false);
   const reconnectTimerRef = useRef<number | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
 
   const strings = UI_STRINGS[language];
   const palette = HOLOGRAM_PALETTES[paletteId];
+
+  // Sync light/dark theme class on <html> and persist preference
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   // Persist lightweight UI preferences, custom knowledge & self-dev state locally + sync to Live Voice
   useEffect(() => {
@@ -983,26 +1006,18 @@ export default function App() {
     }
   }, [isLiveActive, assistantState, stopLiveVoice, startLiveVoice]);
 
-  // Always-on direct voice: connect immediately on open & unlock browser audio on first touch anywhere
+  // Unlock browser audio on first user interaction; voice connects when user activates Voice or Hologram mode
   useEffect(() => {
     const unlock = () => {
       engineRef.current?.unlockAudio();
-      if (!isLiveRef.current && !isConnectingRef.current && !userMutedRef.current) {
-        void startLiveVoice(undefined, undefined, false, true);
-      }
     };
     window.addEventListener('pointerdown', unlock, { passive: true });
     window.addEventListener('keydown', unlock, { passive: true });
-
-    // Start listening immediately on screen open without requiring any button click
-    void startLiveVoice(undefined, undefined, false, true);
 
     return () => {
       window.removeEventListener('pointerdown', unlock);
       window.removeEventListener('keydown', unlock);
     };
-    // Run once on initial mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const speakTextViaTts = useCallback(
@@ -1052,6 +1067,18 @@ export default function App() {
     [voice, customVoice?.styleNote, language],
   );
 
+  const handleStopGeneration = useCallback(() => {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    setIsChatBusy(false);
+    setToolActivityLabel(null);
+    if (!isLiveRef.current) {
+      setAssistantState('idle');
+    }
+  }, []);
+
   const runChatRequest = useCallback(
     async (
       historyForApi: ChatMessage[],
@@ -1059,12 +1086,18 @@ export default function App() {
       attachments?: ChatAttachment[],
       autoSpeak = false,
     ) => {
+      if (chatAbortRef.current) {
+        chatAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
       setIsChatBusy(true);
       setAssistantState('thinking');
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             messages: historyForApi.map((m) => ({
               role: m.role,
@@ -1159,16 +1192,24 @@ export default function App() {
         setLiveSubtitle(stripMarkdownForSpeech(data.reply));
         setIsChatBusy(false);
 
+        chatAbortRef.current = null;
         if (autoSpeak) {
           await speakTextViaTts(data.reply);
         } else if (!isLiveRef.current) {
           setAssistantState('idle');
         }
       } catch (err) {
+        chatAbortRef.current = null;
         setIsChatBusy(false);
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (!isLiveRef.current) {
+            setAssistantState('idle');
+          }
+          return;
+        }
         setAssistantState('error');
         setErrorBanner(
-          err instanceof Error ? err.message : 'Unable to reach Veer.',
+          err instanceof Error ? err.message : 'Unable to reach EVO.',
         );
       }
     },
@@ -1407,18 +1448,7 @@ export default function App() {
 
   const handleOpenChat = useCallback(() => {
     setChatOpen(true);
-    if (messages.length === 0) {
-      const introText = UI_STRINGS[language].introGreeting;
-      const introMsg: ChatMessage = {
-        id: `intro-${Date.now()}`,
-        role: 'model',
-        text: introText,
-        timestamp: Date.now(),
-      };
-      updateActiveThreadMessages(() => [introMsg]);
-      setLiveSubtitle(introText);
-    }
-  }, [messages.length, language, updateActiveThreadMessages]);
+  }, []);
 
   const handleChangeVoice = useCallback(
     (nextVoice: VoiceName) => {
@@ -1492,12 +1522,12 @@ export default function App() {
       : liveSubtitle || strings.welcomeSubtitle;
 
   return (
-    <div className="relative w-full h-[100dvh] overflow-hidden bg-[#030508] select-none">
+    <div className="relative w-full h-[100dvh] overflow-hidden bg-white dark:bg-[#212121]">
       {/* Google Maps Platform Demo Key Quota Banner */}
       {gmpQuotaExceeded && (
         <div
           role="alert"
-          className="sticky top-0 z-50 w-full bg-amber-50 border-b border-amber-300 px-4 py-3 text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3"
+          className="fixed top-0 left-0 right-0 z-50 w-full bg-amber-50 border-b border-amber-300 px-4 py-3 text-sm text-amber-950 flex flex-wrap items-center justify-between gap-3"
         >
           <span>
             <strong>Google Maps daily demo quota reached.</strong> Maps
@@ -1524,291 +1554,12 @@ export default function App() {
         onChange={(e) => void handleSelectHoloPhotoFile(e.target.files?.[0] ?? null)}
       />
 
-      {/* Full-Viewport 3D Hologram & 4-Way Pyramid WebGL Projection Canvas */}
-      <HologramCanvas
-        form={form}
-        paletteId={paletteId}
-        projectionMode={projectionMode}
-        assistantState={assistantState}
-        showPyramidGuide={showPyramidGuide}
-        customHoloImage={customHoloImage}
-        faceDemoTrigger={faceDemoTrigger}
-        getAudioTelemetry={getAudioTelemetry}
-      />
-
-      {/* Minimal Top Bar (Auto-hides in Zen / Fullscreen Projection Mode) */}
-      {!controlsHidden && (
-        <header className="fixed top-0 left-0 right-0 z-20 h-13 px-4 sm:px-6 flex items-center justify-between gap-3 pointer-events-none">
-          {/* Brand Wordmark (Single text element) */}
-          <span className="pointer-events-auto font-display text-base sm:text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
-            Veer
-          </span>
-
-          {/* Quiet Unboxed Live State Text (No pulsing dots, no pill capsule) */}
-          <div className="hidden md:flex items-center gap-2 text-xs font-medium text-slate-300 whitespace-nowrap shrink-0">
-            <span style={{ color: palette.accentCss }}>{statusText}</span>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span className="text-slate-400">
-              {isAnalyzingFace
-                ? strings.calibratingFace
-                : projectionMode === 'pyramid'
-                  ? strings.pyramidMode
-                  : strings.stageMode}
-            </span>
-          </div>
-
-          <div className="pointer-events-auto flex items-center gap-2 shrink-0">
-            {/* Local Companion Relay Management Trigger */}
-            <button
-              type="button"
-              onClick={() => setCompanionModalOpen(true)}
-              className="min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-[#090e18]/92 border border-white/10 hover:border-white/25 text-xs font-medium text-slate-200 hover:text-white transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
-              aria-label="Local Companion"
-              title="EVO Local Companion Relay"
-            >
-              <Laptop className="w-3.5 h-3.5 shrink-0 text-slate-300" />
-              <span className="hidden md:inline">Companion</span>
-            </button>
-
-            {/* In-App PWA Install & Android APK Packaging Trigger */}
-            <PWAInstallButton language={language} paletteId={paletteId} />
-
-            {/* 1-Tap Change Hologram Photo Button right on Voice Chat Screen */}
-            <button
-              type="button"
-              onClick={() => holoPhotoInputRef.current?.click()}
-              className="min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-[#090e18]/92 border border-white/10 hover:border-white/25 text-xs font-medium text-slate-200 hover:text-white transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
-              aria-label={strings.changeHoloPhoto}
-              title={strings.changeHoloPhoto}
-            >
-              <ImagePlus
-                className="w-3.5 h-3.5 shrink-0"
-                style={{
-                  color:
-                    form === 'photo' && customHoloImage
-                      ? palette.accentCss
-                      : '#94a3b8',
-                }}
-              />
-              <span className="hidden sm:inline">{strings.changeHoloPhoto}</span>
-            </button>
-
-            {/* Live GPS Location & Map Trigger */}
-            <button
-              type="button"
-              onClick={handleOpenLocationPanel}
-              className="min-h-[40px] max-w-[140px] sm:max-w-[180px] px-2.5 sm:px-3 rounded-xl bg-[#090e18]/92 border border-white/10 hover:border-white/25 text-xs font-medium text-slate-200 hover:text-white transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
-              aria-label={strings.locationMapTab}
-            >
-              {locationStatus === 'requesting' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-slate-300" />
-              ) : (
-                <MapPin
-                  className="w-3.5 h-3.5 shrink-0"
-                  style={{ color: userLocation ? palette.accentCss : '#94a3b8' }}
-                />
-              )}
-              <span className="truncate">
-                {userLocation?.city || userLocation?.area || strings.locationLabel}
-              </span>
-            </button>
-
-            {/* Interactive Language Switcher */}
-            <div
-              className="flex items-center gap-0.5 p-1 rounded-xl bg-[#090e18]/92 border border-white/10 shrink-0"
-              role="group"
-              aria-label="Language"
-            >
-              {(
-                [
-                  { code: 'gu', label: 'ગુજ' },
-                  { code: 'hi', label: 'हिं' },
-                  { code: 'en', label: 'EN' },
-                ] as const
-              ).map((item) => {
-                const active = language === item.code;
-                return (
-                  <button
-                    key={item.code}
-                    type="button"
-                    onClick={() => handleChangeLanguage(item.code)}
-                    className={`min-h-[34px] min-w-[36px] px-2 sm:px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-slate-100 text-slate-950'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </header>
-      )}
-
-      {/* Error Notice Banner (if microphone blocked or API failure) */}
-      {errorBanner && !controlsHidden && (
-        <div className="fixed top-15 left-1/2 -translate-x-1/2 z-20 w-[min(560px,92vw)] px-4 py-2.5 rounded-xl bg-[#1f1016] border border-rose-500/35 text-xs sm:text-sm text-rose-100 flex items-center justify-between gap-3">
-          <span className="leading-snug">{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner(null)}
-            className="px-2 py-1 text-xs font-medium text-rose-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {strings.close}
-          </button>
-        </div>
-      )}
-
-      {/* Floating Live Holographic Visual Stage Card (When Veer renders a diagram/chart/artwork live) */}
-      {!controlsHidden &&
-        projectionMode === 'stage' &&
-        floatingVisual &&
-        !chatOpen &&
-        !visualStudioOpen &&
-        !knowledgeHubOpen &&
-        !myVoiceOpen && (
-          <div className="fixed top-16 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-5 sm:top-16 z-20 w-[min(430px,92vw)] max-h-[58dvh] overflow-y-auto holo-scroll rounded-2xl bg-[#090e18]/96 border border-white/15 shadow-2xl shadow-black/80">
-            <div className="px-3.5 py-2 border-b border-white/10 flex items-center justify-between gap-2 bg-[#070b13]">
-              <span className="text-[11px] font-semibold text-slate-300 truncate">
-                {strings.visualStudioTitle}
-              </span>
-              <button
-                type="button"
-                onClick={() => setFloatingVisual(null)}
-                className="min-h-[32px] min-w-[32px] rounded-lg text-slate-400 hover:text-white hover:bg-white/8 flex items-center justify-center cursor-pointer"
-                aria-label={strings.close}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-2.5">
-              <VisualRenderer
-                artifact={floatingVisual}
-                paletteId={paletteId}
-                strings={strings}
-                compact
-                onExpand={(art) => {
-                  setActiveVisual(art);
-                  setFloatingVisual(null);
-                  setVisualStudioOpen(true);
-                }}
-              />
-            </div>
-          </div>
-        )}
-
-      {/* Floating Generated File Download Card (When Veer creates a PDF/Excel/Word/PPT/ZIP via Voice) */}
-      {!controlsHidden &&
-        projectionMode === 'stage' &&
-        floatingFile &&
-        !chatOpen &&
-        !fileStudioOpen &&
-        !visualStudioOpen &&
-        !knowledgeHubOpen &&
-        !myVoiceOpen && (
-          <div className="fixed top-16 left-1/2 -translate-x-1/2 sm:left-5 sm:translate-x-0 z-20 w-[min(430px,92vw)] rounded-2xl bg-[#090e18]/96 border border-white/15 shadow-2xl shadow-black/80 overflow-hidden">
-            <div className="px-3.5 py-2 border-b border-white/10 flex items-center justify-between gap-2 bg-[#070b13]">
-              <span
-                className="text-[11px] font-semibold truncate"
-                style={{ color: palette.accentCss }}
-              >
-                {strings.fileReadyLabel}
-              </span>
-              <button
-                type="button"
-                onClick={() => setFloatingFile(null)}
-                className="min-h-[30px] min-w-[30px] rounded-lg text-slate-400 hover:text-white hover:bg-white/8 flex items-center justify-center cursor-pointer"
-                aria-label={strings.close}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-2.5">
-              <GeneratedFileCard
-                file={floatingFile}
-                paletteId={paletteId}
-                strings={strings}
-                compact
-                onPreview={(f) => setPreviewFile(f)}
-              />
-            </div>
-          </div>
-        )}
-
-      {/* Clean Subtitle Ribbon (Hidden in Pyramid 4x & Zen mode so projection stays pure) */}
-      {!controlsHidden && projectionMode === 'stage' && !customizeOpen && (
-        <div className="fixed bottom-[108px] sm:bottom-[114px] left-1/2 -translate-x-1/2 z-10 w-[min(600px,90vw)] pointer-events-none text-center">
-          <div className="inline-block px-4 py-2.5 rounded-2xl bg-[#070b13]/84 border border-white/8">
-            <p className="text-xs sm:text-sm text-slate-100 leading-relaxed line-clamp-2">
-              {displayedSubtitle}
-            </p>
-          </div>
-        </div>
-      )}
-
-      {/* Collapsible Unified Bottom Control Dock */}
-      <ControlDock
-        strings={strings}
-        language={language}
-        assistantState={assistantState}
-        isLiveActive={isLiveActive}
-        form={form}
-        paletteId={paletteId}
-        projectionMode={projectionMode}
-        voice={voice}
-        customVoice={customVoice}
-        customHoloImage={customHoloImage}
-        isAnalyzingFace={isAnalyzingFace}
-        showPyramidGuide={showPyramidGuide}
-        controlsHidden={controlsHidden}
-        customizeOpen={customizeOpen}
-        onToggleControlsHidden={() => setControlsHidden((prev) => !prev)}
-        onToggleCustomize={() => setCustomizeOpen((prev) => !prev)}
-        onToggleVoice={handleToggleVoice}
-        onOpenChat={handleOpenChat}
-        onOpenMyVoice={handleOpenMyVoice}
-        onOpenKnowledgeHub={() => {
-          setHubInitialTab('feeds');
-          setKnowledgeHubOpen(true);
-        }}
-        onOpenVisualStudio={() => {
-          setFloatingVisual(null);
-          setVisualStudioOpen(true);
-        }}
-        onOpenFileStudio={() => {
-          setFloatingFile(null);
-          setFileStudioOpen(true);
-        }}
-        hasActiveVisual={Boolean(activeVisual)}
-        hasGeneratedFiles={generatedFilesHistory.length > 0}
-        onChangeForm={handleChangeForm}
-        onChangePalette={handleChangePalette}
-        onChangeProjection={handleChangeProjection}
-        onChangeVoice={handleChangeVoice}
-        onTriggerHoloPhotoUpload={() => holoPhotoInputRef.current?.click()}
-        onChangeHoloPhotoEffect={(effect) =>
-          setCustomHoloImage((prev) => (prev ? { ...prev, effect } : prev))
-        }
-        onToggleTalkingFace={handleToggleTalkingFace}
-        onOpenFaceAlign={() => setFaceAlignOpen(true)}
-        onTestFaceDemo={() => {
-          setForm('photo');
-          setCustomizeOpen(false);
-          setFaceDemoTrigger(Date.now());
-          engineRef.current?.playOpticalChime(580);
-        }}
-        onRemoveHoloPhoto={handleRemoveHoloPhoto}
-        onTogglePyramidGuide={() => setShowPyramidGuide((prev) => !prev)}
-      />
-
-      {/* Anthropic Claude-Style Split-Pane AI Chat & Artifacts Workspace */}
+      {/* Primary ChatGPT-Style Conversational Workspace (Default View) */}
       <ChatSheet
         open={chatOpen}
         strings={strings}
+        language={language}
+        theme={theme}
         messages={messages}
         threads={threads}
         activeThreadId={activeThread?.id ?? activeThreadId}
@@ -1819,10 +1570,34 @@ export default function App() {
         activeArtifact={activeArtifact}
         threadArtifacts={threadArtifacts}
         paletteId={paletteId}
+        assistantState={assistantState}
+        isLiveActive={isLiveActive}
+        audioSuspended={audioSuspended}
+        liveSubtitle={liveSubtitle}
+        toolActivityLabel={toolActivityLabel}
+        errorBanner={errorBanner}
         isBusy={isChatBusy}
         replayingId={replayingId}
         exportingMsgId={exportingMsgId}
-        onClose={() => setChatOpen(false)}
+        customVoice={customVoice}
+        userLocation={userLocation}
+        onToggleTheme={handleToggleTheme}
+        onChangeLanguage={handleChangeLanguage}
+        onDismissError={() => setErrorBanner(null)}
+        onToggleVoice={handleToggleVoice}
+        onSwitchToHologram={() => setChatOpen(false)}
+        onOpenMyVoice={handleOpenMyVoice}
+        onOpenKnowledgeHub={() => {
+          setHubInitialTab('feeds');
+          setKnowledgeHubOpen(true);
+        }}
+        onOpenVisualStudio={() => {
+          setFloatingVisual(null);
+          setVisualStudioOpen(true);
+        }}
+        onOpenLocation={handleOpenLocationPanel}
+        onOpenCompanion={() => setCompanionModalOpen(true)}
+        onStopGeneration={handleStopGeneration}
         onChangeMode={(mode) => setChatMode(mode)}
         onChangeResponseStyle={(style) => setResponseStyle(style)}
         onOpenProjects={() => setProjectModalOpen(true)}
@@ -1863,7 +1638,6 @@ export default function App() {
         onPreviewFile={(file) => setPreviewFile(file)}
         onExpandVisual={(art) => {
           setActiveVisual(art);
-          setChatOpen(false);
           setVisualStudioOpen(true);
         }}
         onNewThread={() => {
@@ -1881,6 +1655,92 @@ export default function App() {
           setLiveSubtitle('');
         }}
       />
+
+      {/* Full-Viewport 3D Hologram & 4-Way Pyramid WebGL Stage (Accessible via Hologram Mode) */}
+      {!chatOpen && (
+        <HologramWorkspace
+          strings={strings}
+          language={language}
+          form={form}
+          paletteId={paletteId}
+          projectionMode={projectionMode}
+          assistantState={assistantState}
+          isLiveActive={isLiveActive}
+          audioSuspended={audioSuspended}
+          liveSubtitle={liveSubtitle}
+          toolActivityLabel={toolActivityLabel}
+          messages={messages}
+          errorBanner={errorBanner}
+          statusText={statusText}
+          displayedSubtitle={displayedSubtitle}
+          voice={voice}
+          customVoice={customVoice}
+          customHoloImage={customHoloImage}
+          isAnalyzingFace={isAnalyzingFace}
+          faceDemoTrigger={faceDemoTrigger}
+          showPyramidGuide={showPyramidGuide}
+          controlsHidden={controlsHidden}
+          customizeOpen={customizeOpen}
+          userLocation={userLocation}
+          locationStatus={locationStatus}
+          floatingVisual={floatingVisual}
+          floatingFile={floatingFile}
+          hasActiveVisual={Boolean(activeVisual)}
+          hasGeneratedFiles={generatedFilesHistory.length > 0}
+          visualStudioOpen={visualStudioOpen}
+          fileStudioOpen={fileStudioOpen}
+          knowledgeHubOpen={knowledgeHubOpen}
+          myVoiceOpen={myVoiceOpen}
+          getAudioTelemetry={getAudioTelemetry}
+          onOpenChat={handleOpenChat}
+          onOpenCompanion={() => setCompanionModalOpen(true)}
+          onTriggerHoloPhotoUpload={() => holoPhotoInputRef.current?.click()}
+          onOpenLocation={handleOpenLocationPanel}
+          onChangeLanguage={handleChangeLanguage}
+          onDismissError={() => setErrorBanner(null)}
+          onDismissFloatingVisual={() => setFloatingVisual(null)}
+          onExpandFloatingVisual={(art) => {
+            setActiveVisual(art);
+            setFloatingVisual(null);
+            setVisualStudioOpen(true);
+          }}
+          onDismissFloatingFile={() => setFloatingFile(null)}
+          onPreviewFile={(f) => setPreviewFile(f)}
+          onToggleControlsHidden={() => setControlsHidden((prev) => !prev)}
+          onToggleCustomize={() => setCustomizeOpen((prev) => !prev)}
+          onToggleVoice={handleToggleVoice}
+          onOpenMyVoice={handleOpenMyVoice}
+          onOpenKnowledgeHub={() => {
+            setHubInitialTab('feeds');
+            setKnowledgeHubOpen(true);
+          }}
+          onOpenVisualStudio={() => {
+            setFloatingVisual(null);
+            setVisualStudioOpen(true);
+          }}
+          onOpenFileStudio={() => {
+            setFloatingFile(null);
+            setFileStudioOpen(true);
+          }}
+          onChangeForm={handleChangeForm}
+          onChangePalette={handleChangePalette}
+          onChangeProjection={handleChangeProjection}
+          onChangeVoice={handleChangeVoice}
+          onChangeHoloPhotoEffect={(effect) =>
+            setCustomHoloImage((prev) => (prev ? { ...prev, effect } : prev))
+          }
+          onToggleTalkingFace={handleToggleTalkingFace}
+          onOpenFaceAlign={() => setFaceAlignOpen(true)}
+          onTestFaceDemo={() => {
+            setForm('photo');
+            setCustomizeOpen(false);
+            setFaceDemoTrigger(Date.now());
+            engineRef.current?.playOpticalChime(580);
+          }}
+          onRemoveHoloPhoto={handleRemoveHoloPhoto}
+          onTogglePyramidGuide={() => setShowPyramidGuide((prev) => !prev)}
+        />
+      )}
 
       {/* Claude-Style Projects Workspace Manager */}
       <ProjectModal

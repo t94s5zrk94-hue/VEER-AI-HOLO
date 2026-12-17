@@ -1,9 +1,15 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
-    --font-display: 'Outfit', 'Noto Sans Gujarati', system-ui, sans-serif;
-    --font-sans: 'Plus Jakarta Sans', 'Noto Sans Gujarati', system-ui, sans-serif;
+    --font-display: 'Outfit', 'Noto Sans Gujarati', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', 'Noto Sans Gujarati', system-ui, -apple-system, sans-serif;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
   }
 
   html,
@@ -13,11 +19,19 @@
     width: 100%;
     margin: 0;
     padding: 0;
-    background-color: #030508;
-    color: #f1f5f9;
+    background-color: #ffffff;
+    color: #171717;
     font-family: var(--font-sans);
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  .dark html,
+  html.dark,
+  .dark body,
+  .dark #root {
+    background-color: #212121;
+    color: #ececec;
   }
 }
 
@@ -25,9 +39,10 @@
   font-family: var(--font-display);
 }
 
-/* Custom sleek dark scrollbar for chat sheet */
+/* Subtle dual-theme scrollbar */
 .holo-scroll::-webkit-scrollbar {
-  width: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 .holo-scroll::-webkit-scrollbar-track {
@@ -35,8 +50,69 @@
 }
 
 .holo-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(115, 115, 115, 0.25);
   border-radius: 9999px;
+}
+
+.holo-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(115, 115, 115, 0.42);
+}
+
+.dark .holo-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.dark .holo-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* EVO UI-02 Hologram Stage lightweight compositor-only animations */
+@keyframes evo-holo-ring-breathe {
+  0%, 100% {
+    opacity: 0.42;
+    transform: translate(-50%, 0) perspective(640px) rotateX(74deg) scale(1);
+  }
+  50% {
+    opacity: 0.68;
+    transform: translate(-50%, 0) perspective(640px) rotateX(74deg) scale(1.03);
+  }
+}
+
+@keyframes evo-holo-particle-float {
+  0%, 100% {
+    opacity: 0.16;
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    opacity: 0.44;
+    transform: translate3d(0, -14px, 0);
+  }
+}
+
+@keyframes evo-voice-ring {
+  0% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.38);
+  }
+}
+
+.evo-holo-ring {
+  animation: evo-holo-ring-breathe 6.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.evo-holo-particle {
+  animation: evo-holo-particle-float 7s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.evo-voice-pulse-ring {
+  animation: evo-voice-ring 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {

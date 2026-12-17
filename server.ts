@@ -545,11 +545,54 @@ function resolveVoiceConfig(voiceParam: string | undefined): VoiceConfig {
   return { prebuiltVoiceConfig: { voiceName: DEFAULT_VOICE } };
 }
 
+function rateLimiter(limit: number, windowMs: number = 60_000) {
+  const hits = new Map<string, { count: number; resetTime: number }>();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [ip, r] of hits) if (now > r.resetTime) hits.delete(ip);
+  }, windowMs).unref();
+  return (req: any, res: any, next: any) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const record = hits.get(ip);
+    if (!record || now > record.resetTime) {
+      hits.set(ip, { count: 1, resetTime: now + windowMs });
+      return next();
+    }
+    record.count++;
+    if (record.count > limit) {
+      const retryAfter = Math.ceil((record.resetTime - now) / 1000);
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        error: 'Too Many Requests',
+        message: `Rate limit exceeded. Please try again after ${retryAfter} seconds.`,
+      });
+    }
+    return next();
+  };
+}
+
+const wsConnectionsByIp = new Map<string, number>();
+const MAX_WS_PER_IP = 5;
+function clientIp(request: http.IncomingMessage): string {
+  const fwd = String(request.headers['x-forwarded-for'] || '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  return fwd.length ? fwd[fwd.length - 1] : request.socket.remoteAddress || 'unknown';
+}
+
 async function startServer() {
   const app = express();
   const trustProxyHops = resolveTrustProxyHops();
   app.set('trust proxy', trustProxyHops > 0 ? trustProxyHops : false);
   app.use(express.json({ limit: '15mb' }));
+
+  const expensiveEndpoints = [
+    '/api/chat', '/api/tts', '/api/voice', '/api/files/generate',
+    '/api/files/create-with-ai', '/api/visual/generate',
+    '/api/self-dev/evolve', '/api/avatar/analyze-face',
+  ];
+  app.use(expensiveEndpoints, rateLimiter(20));
+  app.use('/api', rateLimiter(120));
 
   const companionStore = createCompanionStore();
   const companionAuth = new CompanionAuthController({ store: companionStore });
@@ -1874,7 +1917,7 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const viteHmrNoopWss = new WebSocketServer({
     noServer: true,
     handleProtocols: (protocols) => (protocols.has('vite-hmr') ? 'vite-hmr' : false),
@@ -1897,6 +1940,19 @@ async function startServer() {
       isProduction: process.env.NODE_ENV === 'production',
       disableHmr: process.env.DISABLE_HMR === 'true',
       onLiveUpgrade: (request, socket, head) => {
+        const ip = clientIp(request);
+        const current = wsConnectionsByIp.get(ip) || 0;
+        if (current >= MAX_WS_PER_IP) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wsConnectionsByIp.set(ip, current + 1);
+        socket.once('close', () => {
+          const n = (wsConnectionsByIp.get(ip) || 1) - 1;
+          if (n <= 0) wsConnectionsByIp.delete(ip);
+          else wsConnectionsByIp.set(ip, n);
+        });
         wss.handleUpgrade(request, socket, head, (ws) => {
           wss.emit('connection', ws, request);
         });
@@ -2285,11 +2341,29 @@ async function startServer() {
     console.log(`Veer Holo server running on http://0.0.0.0:${PORT}`);
   });
 
-  const handleShutdown = () => {
-    companionRelay.shutdown();
+  let shuttingDown = false;
+  const handleShutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceExitTimer = setTimeout(() => {
+      process.exit(0);
+    }, 5_000);
+    forceExitTimer.unref?.();
+
+    void companionRelay
+      .shutdown()
+      .catch((err) => {
+        console.error(`[companion] Error during ${signal} graceful shutdown:`, err);
+      })
+      .finally(() => {
+        server.close(() => {
+          clearTimeout(forceExitTimer);
+          process.exit(0);
+        });
+      });
   };
-  process.once('SIGTERM', handleShutdown);
-  process.once('SIGINT', handleShutdown);
+  process.once('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.once('SIGINT', () => handleShutdown('SIGINT'));
 }
 
 startServer();

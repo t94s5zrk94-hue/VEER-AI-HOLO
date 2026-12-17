@@ -839,21 +839,87 @@ test('10. Invalid JSON, wrong protocolVersion, disallowed message type, skewed t
     assert.equal(reply.type, 'ERROR');
     assert.equal(reply.payload.code, 'INVALID_TIMESTAMP');
 
-    // Duplicate / replayed messageId
-    const fixedId = crypto.randomUUID();
-    const firstMsg = makeEnvelope('HEARTBEAT', {}, h.now(), { messageId: fixedId });
+    // Unauthenticated HEARTBEAT must reject with UNAUTHORIZED without consuming replay storage
+    const unauthFixedId = crypto.randomUUID();
+    const unauthHeartbeat = makeEnvelope('HEARTBEAT', {}, h.now(), { messageId: unauthFixedId });
     replyP = waitForNextMessage(ws);
-    ws.send(JSON.stringify(firstMsg));
+    ws.send(JSON.stringify(unauthHeartbeat));
     reply = await replyP;
+    assert.equal(reply.type, 'ERROR');
     assert.equal(reply.payload.code, 'UNAUTHORIZED');
 
     replyP = waitForNextMessage(ws);
-    ws.send(JSON.stringify(firstMsg));
+    ws.send(JSON.stringify(unauthHeartbeat));
     reply = await replyP;
     assert.equal(reply.type, 'ERROR');
-    assert.equal(reply.payload.code, 'DUPLICATE_MESSAGE_ID');
+    assert.equal(reply.payload.code, 'UNAUTHORIZED');
 
     ws.close();
+
+    // Authenticated duplicate / replayed messageId MUST be rejected with DUPLICATE_MESSAGE_ID
+    const { cookie, csrfToken } = await loginAsOwner(h.baseUrl);
+    const issued = await generateCode(h.baseUrl, cookie, csrfToken);
+    const pairWs = await openWs(h.wsUrl);
+    pairWs.send(
+      JSON.stringify(
+        makeEnvelope(
+          'PAIR_REQUEST',
+          {
+            pairingCode: issued.pairingCode,
+            deviceId: 'win-dev-replay-10',
+            deviceName: 'Replay Check PC',
+            clientVersion: '1.0.0',
+          },
+          h.now(),
+        ),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const st = (await (
+      await fetch(`${h.baseUrl}/api/companion/status`, { headers: { Cookie: cookie } })
+    ).json()) as { pendingRequests: Array<{ id: string }> };
+
+    const approvedPromise = waitForNextMessage(pairWs);
+    await fetch(`${h.baseUrl}/api/companion/requests/${st.pendingRequests[0].id}/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookie,
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify({}),
+    });
+    const rawCredential = String((await approvedPromise).payload.deviceCredential);
+    pairWs.close();
+
+    const authWs = await openWs(h.wsUrl);
+    const authPromise = waitForNextMessage(authWs);
+    authWs.send(
+      JSON.stringify(
+        makeEnvelope(
+          'DEVICE_HELLO',
+          { deviceId: 'win-dev-replay-10', deviceCredential: rawCredential },
+          h.now(),
+        ),
+      ),
+    );
+    const authed = await authPromise;
+    assert.equal(authed.type, 'DEVICE_AUTHENTICATED');
+
+    const fixedId = crypto.randomUUID();
+    const firstAuthHb = makeEnvelope('HEARTBEAT', {}, h.now(), { messageId: fixedId });
+    const firstAckP = waitForNextMessage(authWs);
+    authWs.send(JSON.stringify(firstAuthHb));
+    const firstAck = await firstAckP;
+    assert.equal(firstAck.type, 'HEARTBEAT_ACK');
+
+    const dupReplyP = waitForNextMessage(authWs);
+    authWs.send(JSON.stringify(firstAuthHb));
+    const dupReply = await dupReplyP;
+    assert.equal(dupReply.type, 'ERROR');
+    assert.equal(dupReply.payload.code, 'DUPLICATE_MESSAGE_ID');
+
+    authWs.close();
   } finally {
     await h.close();
   }

@@ -2,8 +2,23 @@ import * as THREE from 'three';
 import {
   createBeamConeMaterial,
   createHoloPointsMaterial,
+  createLightingFlareMaterial,
   createPhotoHoloShaderMaterial,
 } from './shaders';
+
+export interface ParticleFieldState {
+  count: number;
+  baseAngle: Float32Array;
+  baseRadius: Float32Array;
+  phase: Float32Array;
+  speedMul: Float32Array;
+  offset: Float32Array;
+  velocity: Float32Array;
+  heat: Float32Array;
+  positions: Float32Array;
+  positionAttr: THREE.BufferAttribute;
+  heatAttr: THREE.BufferAttribute;
+}
 
 export interface HologramEntityHandles {
   root: THREE.Group;
@@ -28,6 +43,13 @@ export interface HologramEntityHandles {
   lotusMandala: THREE.Mesh;
   beamMaterial: THREE.ShaderMaterial;
   pointsMaterial: THREE.ShaderMaterial;
+  particleState: ParticleFieldState;
+  flareGroup: THREE.Group;
+  flarePointLight: THREE.PointLight;
+  primaryFlareMesh: THREE.Mesh;
+  ghostFlareMesh: THREE.Mesh;
+  primaryFlareMat: THREE.ShaderMaterial;
+  ghostFlareMat: THREE.ShaderMaterial;
   pedestalGlowRing: THREE.MeshStandardMaterial;
   accentMaterial: THREE.MeshBasicMaterial;
   wireMaterial: THREE.MeshBasicMaterial;
@@ -286,7 +308,7 @@ export function buildHologramWorld(
 
   // Volumetric upward projection cone
   const beamGeo = track(new THREE.CylinderGeometry(1.52, 0.68, 2.55, 48, 1, true));
-  const beamMaterial = track(createBeamConeMaterial(primaryHex));
+  const beamMaterial = track(createBeamConeMaterial(primaryHex, coreHex));
   const beamMesh = new THREE.Mesh(beamGeo, beamMaterial);
   beamMesh.position.y = 1.48;
   beamMesh.renderOrder = 1;
@@ -606,31 +628,90 @@ export function buildHologramWorld(
   root.add(photoGroup);
 
   // =========================================================================
-  // 5. RISING HOLOGRAPHIC LIGHT MOTES (Particle Field)
+  // 5. RISING HOLOGRAPHIC LIGHT MOTES (Interactive Spring-Repulsion Particle Field)
   // =========================================================================
-  const particleCount = 190;
+  const particleCount = 340;
+  const baseAngle = new Float32Array(particleCount);
+  const baseRadius = new Float32Array(particleCount);
+  const speedMul = new Float32Array(particleCount);
+  const offset = new Float32Array(particleCount * 3);
+  const velocity = new Float32Array(particleCount * 3);
+  const heat = new Float32Array(particleCount);
   const positions = new Float32Array(particleCount * 3);
   const scales = new Float32Array(particleCount);
   const phases = new Float32Array(particleCount);
 
   for (let i = 0; i < particleCount; i++) {
     const angle = Math.random() * Math.PI * 2;
-    const radius = 0.25 + Math.random() * 1.05;
-    positions[i * 3] = Math.cos(angle) * radius;
-    positions[i * 3 + 1] = -1.15 + Math.random() * 2.5;
-    positions[i * 3 + 2] = Math.sin(angle) * radius;
-    scales[i] = 0.5 + Math.random() * 1.4;
-    phases[i] = Math.random();
+    const radius = 0.28 + Math.random() * 1.15;
+    const phaseVal = Math.random();
+    baseAngle[i] = angle;
+    baseRadius[i] = radius;
+    phases[i] = phaseVal;
+    speedMul[i] = 0.78 + Math.random() * 0.55;
+    scales[i] = 0.52 + Math.random() * 1.38;
+
+    const y = -1.25 + phaseVal * 2.75;
+    const swayAngle = angle + phaseVal * 1.4;
+    positions[i * 3] = Math.cos(swayAngle) * radius;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = Math.sin(swayAngle) * radius;
   }
 
   const pointsGeo = track(new THREE.BufferGeometry());
-  pointsGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  const positionAttr = new THREE.BufferAttribute(positions, 3);
+  positionAttr.setUsage(THREE.DynamicDrawUsage);
+  const heatAttr = new THREE.BufferAttribute(heat, 1);
+  heatAttr.setUsage(THREE.DynamicDrawUsage);
+
+  pointsGeo.setAttribute('position', positionAttr);
   pointsGeo.setAttribute('aScale', new THREE.BufferAttribute(scales, 1));
   pointsGeo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+  pointsGeo.setAttribute('aHeat', heatAttr);
 
-  const pointsMaterial = track(createHoloPointsMaterial(primaryHex));
+  const pointsMaterial = track(createHoloPointsMaterial(primaryHex, coreHex));
   const points = new THREE.Points(pointsGeo, pointsMaterial);
+  points.frustumCulled = false;
   root.add(points);
+
+  const particleState: ParticleFieldState = {
+    count: particleCount,
+    baseAngle,
+    baseRadius,
+    phase: phases,
+    speedMul,
+    offset,
+    velocity,
+    heat,
+    positions,
+    positionAttr,
+    heatAttr,
+  };
+
+  // =========================================================================
+  // 6. INTERACTIVE DRAG LIGHTING FLARE RIG (Dynamic PointLight + Optical Billboards)
+  // =========================================================================
+  const flareGroup = new THREE.Group();
+  flareGroup.visible = false;
+
+  const flarePointLight = new THREE.PointLight(new THREE.Color(primaryHex), 0, 5.8, 1.8);
+  flareGroup.add(flarePointLight);
+
+  const primaryFlareGeo = track(new THREE.PlaneGeometry(1.75, 1.75));
+  const primaryFlareMat = track(createLightingFlareMaterial(primaryHex, coreHex, false));
+  const primaryFlareMesh = new THREE.Mesh(primaryFlareGeo, primaryFlareMat);
+  primaryFlareMesh.renderOrder = 12;
+  primaryFlareMesh.frustumCulled = false;
+  flareGroup.add(primaryFlareMesh);
+
+  const ghostFlareGeo = track(new THREE.PlaneGeometry(0.95, 0.95));
+  const ghostFlareMat = track(createLightingFlareMaterial(primaryHex, coreHex, true));
+  const ghostFlareMesh = new THREE.Mesh(ghostFlareGeo, ghostFlareMat);
+  ghostFlareMesh.renderOrder = 11;
+  ghostFlareMesh.frustumCulled = false;
+  flareGroup.add(ghostFlareMesh);
+
+  root.add(flareGroup);
 
   return {
     root,
@@ -655,6 +736,13 @@ export function buildHologramWorld(
     lotusMandala,
     beamMaterial,
     pointsMaterial,
+    particleState,
+    flareGroup,
+    flarePointLight,
+    primaryFlareMesh,
+    ghostFlareMesh,
+    primaryFlareMat,
+    ghostFlareMat,
     pedestalGlowRing,
     accentMaterial,
     wireMaterial,

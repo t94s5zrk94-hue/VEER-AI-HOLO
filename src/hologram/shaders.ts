@@ -11,6 +11,8 @@ export interface HologramShaderUniforms {
   uSecondaryColor: THREE.IUniform<THREE.Color>;
   uCoreColor: THREE.IUniform<THREE.Color>;
   uOpacity: THREE.IUniform<number>;
+  uFlarePos: THREE.IUniform<THREE.Vector3>;
+  uFlareIntensity: THREE.IUniform<number>;
 }
 
 export function createHologramShaderMaterial(
@@ -29,6 +31,8 @@ export function createHologramShaderMaterial(
     uSecondaryColor: { value: new THREE.Color(secondaryHex) },
     uCoreColor: { value: new THREE.Color(coreHex) },
     uOpacity: { value: opacity },
+    uFlarePos: { value: new THREE.Vector3(0, 0, 0) },
+    uFlareIntensity: { value: 0 },
   };
 
   return new THREE.ShaderMaterial({
@@ -85,6 +89,8 @@ export function createHologramShaderMaterial(
       uniform vec3 uSecondaryColor;
       uniform vec3 uCoreColor;
       uniform float uOpacity;
+      uniform vec3 uFlarePos;
+      uniform float uFlareIntensity;
 
       varying vec3 vNormalWorld;
       varying vec3 vWorldPos;
@@ -128,8 +134,13 @@ export function createHologramShaderMaterial(
         // Add slight shimmer on glitch frames
         finalCol += uCoreColor * vGlitch * 0.25;
 
+        // Interactive mouse-drag lighting flare proximity highlight
+        float flareDist = length(vWorldPos - uFlarePos);
+        float flareProx = exp(-flareDist * flareDist * 1.45) * uFlareIntensity;
+        finalCol += mix(uCoreColor, vec3(1.0), 0.28) * flareProx * (0.48 + fresnel * 0.72);
+
         float alpha = (0.16 + fresnel * 0.82 + sweepBand * 0.4 + materializeEdge * 0.9) * scan * bottomFade * uOpacity;
-        alpha = clamp(alpha * (1.0 + energyBoost * 0.45), 0.0, 1.0);
+        alpha = clamp(alpha * (1.0 + energyBoost * 0.45) + flareProx * 0.24, 0.0, 1.0);
 
         gl_FragColor = vec4(finalCol, alpha);
       }
@@ -137,12 +148,18 @@ export function createHologramShaderMaterial(
   });
 }
 
-export function createBeamConeMaterial(primaryHex: string): THREE.ShaderMaterial {
+export function createBeamConeMaterial(
+  primaryHex: string,
+  coreHex = primaryHex,
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uAudioLevel: { value: 0 },
       uColor: { value: new THREE.Color(primaryHex) },
+      uCoreColor: { value: new THREE.Color(coreHex) },
+      uFlarePos: { value: new THREE.Vector3(0, 0, 0) },
+      uFlareIntensity: { value: 0 },
     },
     transparent: true,
     depthWrite: false,
@@ -165,6 +182,9 @@ export function createBeamConeMaterial(primaryHex: string): THREE.ShaderMaterial
       uniform float uTime;
       uniform float uAudioLevel;
       uniform vec3 uColor;
+      uniform vec3 uCoreColor;
+      uniform vec3 uFlarePos;
+      uniform float uFlareIntensity;
 
       varying vec2 vUv;
       varying vec3 vNormalWorld;
@@ -182,19 +202,27 @@ export function createBeamConeMaterial(primaryHex: string): THREE.ShaderMaterial
         float rays = sin(angle * 10.0 + uTime * 0.9) * 0.5 + 0.5;
         rays *= sin(angle * 6.0 - uTime * 0.55) * 0.5 + 0.5;
 
-        float intensity = (0.14 + rays * 0.14 + uAudioLevel * 0.14) * verticalFade * edgeFade;
-        gl_FragColor = vec4(uColor, clamp(intensity, 0.0, 0.42));
+        float flareDist = length(vWorldPos - uFlarePos);
+        float flareProx = exp(-flareDist * flareDist * 1.15) * uFlareIntensity;
+
+        float intensity = (0.14 + rays * 0.14 + uAudioLevel * 0.14 + flareProx * 0.24) * verticalFade * edgeFade;
+        vec3 col = mix(uColor, uCoreColor, clamp(flareProx * 0.75, 0.0, 1.0));
+        gl_FragColor = vec4(col, clamp(intensity, 0.0, 0.52));
       }
     `,
   });
 }
 
-export function createHoloPointsMaterial(primaryHex: string): THREE.ShaderMaterial {
+export function createHoloPointsMaterial(
+  primaryHex: string,
+  coreHex = '#ffffff',
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
       uAudioLevel: { value: 0 },
       uColor: { value: new THREE.Color(primaryHex) },
+      uCoreColor: { value: new THREE.Color(coreHex) },
       uPixelRatio: { value: 1 },
     },
     transparent: true,
@@ -203,40 +231,137 @@ export function createHoloPointsMaterial(primaryHex: string): THREE.ShaderMateri
     vertexShader: `
       attribute float aScale;
       attribute float aPhase;
+      attribute float aHeat;
 
-      uniform float uTime;
       uniform float uAudioLevel;
       uniform float uPixelRatio;
 
       varying float vAlpha;
+      varying float vHeat;
 
       void main() {
-        vec3 pos = position;
-        float speed = 0.22 + uAudioLevel * 0.45;
-        float cycle = fract((pos.y + 1.15) / 2.6 + uTime * speed * 0.22 + aPhase);
-        pos.y = -1.15 + cycle * 2.6;
+        float hNorm = clamp((position.y + 1.25) / 2.75, 0.02, 0.98);
+        vHeat = clamp(aHeat, 0.0, 1.0);
+        float baseAlpha = sin(hNorm * 3.14159) * (0.48 + uAudioLevel * 0.52);
+        vAlpha = max(baseAlpha, vHeat * 0.96);
 
-        float angle = uTime * 0.35 + aPhase * 6.2831;
-        float drift = 0.06 * sin(uTime * 1.4 + aPhase * 10.0);
-        pos.x += cos(angle) * drift;
-        pos.z += sin(angle) * drift;
-
-        vAlpha = sin(cycle * 3.14159) * (0.45 + uAudioLevel * 0.55);
-
-        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-        gl_PointSize = aScale * uPixelRatio * (150.0 / max(1.0, -mvPosition.z));
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        float sizeBoost = 1.0 + vHeat * 1.45;
+        gl_PointSize = aScale * sizeBoost * uPixelRatio * (155.0 / max(1.0, -mvPosition.z));
         gl_Position = projectionMatrix * mvPosition;
       }
     `,
     fragmentShader: `
       uniform vec3 uColor;
+      uniform vec3 uCoreColor;
       varying float vAlpha;
+      varying float vHeat;
 
       void main() {
         float dist = length(gl_PointCoord - vec2(0.5));
         if (dist > 0.5) discard;
-        float strength = pow(1.0 - dist * 2.0, 2.2);
-        gl_FragColor = vec4(uColor * 1.35, strength * vAlpha);
+        float halo = pow(1.0 - dist * 2.0, 2.0);
+        float core = pow(1.0 - dist * 2.0, 4.5);
+        vec3 baseCol = uColor * 1.35;
+        vec3 hotCol = mix(uCoreColor * 1.55, vec3(1.0), 0.45);
+        vec3 col = mix(baseCol, hotCol, vHeat * 0.85) + hotCol * core * vHeat * 0.65;
+        gl_FragColor = vec4(col, halo * vAlpha);
+      }
+    `,
+  });
+}
+
+export function createLightingFlareMaterial(
+  primaryHex: string,
+  coreHex: string,
+  isGhost = false,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uIntensity: { value: 0 },
+      uSpeed: { value: 0 },
+      uDragAngle: { value: 0 },
+      uColor: { value: new THREE.Color(primaryHex) },
+      uCoreColor: { value: new THREE.Color(coreHex) },
+      uIsGhost: { value: isGhost ? 1 : 0 },
+    },
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    vertexShader: `
+      varying vec2 vUv;
+
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uIntensity;
+      uniform float uSpeed;
+      uniform float uDragAngle;
+      uniform vec3 uColor;
+      uniform vec3 uCoreColor;
+      uniform float uIsGhost;
+
+      varying vec2 vUv;
+
+      void main() {
+        if (uIntensity <= 0.002) {
+          discard;
+        }
+
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        float edgeMask = 1.0 - smoothstep(0.68, 1.0, r);
+        if (edgeMask <= 0.001) {
+          discard;
+        }
+
+        if (uIsGhost > 0.5) {
+          // Secondary optical lens-flare iris ring + chromatic halo
+          float ring = exp(-pow((r - 0.54) * 9.5, 2.0)) * 0.58;
+          float innerGlow = exp(-r * r * 5.0) * 0.34;
+          float rimSplit = exp(-pow((r - 0.62) * 14.0, 2.0)) * 0.32;
+          vec3 col = uCoreColor * innerGlow + uColor * ring + mix(uColor, vec3(0.7, 0.92, 1.0), 0.5) * rimSplit;
+          float alpha = (ring + innerGlow + rimSplit) * uIntensity * 0.72 * edgeMask;
+          gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.85));
+          return;
+        }
+
+        // Primary optical drag flare: plasma core + rotating starburst + anamorphic streak
+        float angle = atan(p.y, p.x);
+
+        float core = exp(-r * 8.2) * 1.35;
+        float corona = exp(-r * 2.8) * 0.42;
+
+        // 6-ray primary diffraction starburst + 4-ray counter-rotating secondary spokes
+        float rayA = pow(abs(cos(angle * 3.0 + uTime * 1.1 + uDragAngle * 0.35)), 16.0);
+        float rayB = pow(abs(cos(angle * 2.0 - uTime * 0.85)), 12.0);
+        float starburst = (rayA * 0.68 + rayB * 0.35) * exp(-r * 3.5);
+
+        // Anamorphic optical flare streak aligned subtly with drag direction
+        float streakTilt = uDragAngle * 0.28;
+        float cs = cos(streakTilt);
+        float sn = sin(streakTilt);
+        vec2 rp = vec2(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+        float streakFalloffX = max(1.15, 2.9 - uSpeed * 1.35);
+        float anamorphicStreak = exp(-abs(rp.y) * 24.0) * exp(-abs(rp.x) * streakFalloffX) * (0.65 + uSpeed * 0.75);
+
+        // Expanding holographic pulse halo
+        float haloRing = exp(-pow((r - (0.36 + uSpeed * 0.08)) * 11.0, 2.0)) * 0.34;
+
+        vec3 hotWhite = mix(uCoreColor, vec3(1.0), 0.72);
+        vec3 col = hotWhite * (core + anamorphicStreak * 0.85)
+          + uCoreColor * (starburst * 0.95 + haloRing)
+          + uColor * (corona + anamorphicStreak * 0.45);
+
+        float alpha = (core + corona + starburst + anamorphicStreak + haloRing) * uIntensity * edgeMask;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
       }
     `,
   });

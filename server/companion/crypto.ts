@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import type { SealedCredentialEnvelope } from './types.ts';
 
 // Unambiguous uppercase alphanumeric alphabet (32 symbols = 5 bits/char)
 const PAIRING_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -197,4 +198,220 @@ export function verifyCsrfToken(
   const bufB = Buffer.from(expected, 'utf-8');
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// ============================================================================
+// Distributed Replay Key Hashing & Ephemeral Cross-Instance Credential Sealing
+// ============================================================================
+
+/**
+ * Deterministic keyed HMAC-SHA256 document ID for distributed message replay
+ * deduplication, scoped strictly to protocol version and device/client identity.
+ */
+export function hashReplayId(
+  protocolVersion: number,
+  scope: string,
+  messageId: string,
+  serverSecret: string,
+): string {
+  const normalizedScope = scope.trim();
+  const normalizedMessageId = messageId.trim();
+  const digest = crypto
+    .createHmac('sha256', `evo-companion-replay-v${protocolVersion}:${serverSecret}`)
+    .update(`${normalizedScope}\0${normalizedMessageId}`)
+    .digest('hex');
+  return `replay_v${protocolVersion}_${digest}`;
+}
+
+export interface EphemeralPairingKeyPair {
+  publicKeySpkiB64: string;
+  privateKey: crypto.KeyObject;
+}
+
+/**
+ * Generates an ephemeral, single-use X25519 key pair held strictly in the
+ * holding instance's volatile memory for the lifetime of a single pending
+ * pairing WebSocket connection. Never persisted.
+ */
+export function generateEphemeralPairingKeyPair(): EphemeralPairingKeyPair {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+  const spkiDer = publicKey.export({ type: 'spki', format: 'der' });
+  return {
+    publicKeySpkiB64: Buffer.from(spkiDer).toString('base64url'),
+    privateKey,
+  };
+}
+
+export interface PairingSealContext {
+  requestId: string;
+  deviceId: string;
+  ownerId: string;
+  targetInstanceId: string;
+  targetConnectionId: string;
+}
+
+function buildPairingSealAad(context: PairingSealContext): Buffer {
+  return Buffer.from(
+    [
+      'evo-companion-pair-seal-v1',
+      context.requestId,
+      context.deviceId,
+      context.ownerId,
+      context.targetInstanceId,
+      context.targetConnectionId,
+    ].join('|'),
+    'utf-8',
+  );
+}
+
+function deriveSealAesKey(
+  sharedSecret: Buffer,
+  salt: Buffer,
+  aad: Buffer,
+  serverSecret: string,
+): Buffer {
+  const domainBinding = crypto
+    .createHmac('sha256', `evo-companion-pair-seal-key-v1:${serverSecret}`)
+    .update(aad)
+    .digest();
+  const ikm = Buffer.concat([sharedSecret, domainBinding]);
+  const derived = crypto.hkdfSync('sha256', ikm, salt, aad, 32);
+  return Buffer.from(derived);
+}
+
+/**
+ * Seals a freshly generated raw device credential for cross-instance delivery
+ * to the exact pending WebSocket connection holding the recipient X25519
+ * private key. Plaintext credentials are NEVER written to Firestore.
+ */
+export function sealDeviceCredential(
+  rawCredential: string,
+  recipientPublicKeySpkiB64: string,
+  context: PairingSealContext,
+  serverSecret: string,
+): SealedCredentialEnvelope {
+  if (!rawCredential || !recipientPublicKeySpkiB64 || !serverSecret) {
+    throw new Error('Missing required parameters for credential sealing.');
+  }
+
+  const recipientPubDer = Buffer.from(recipientPublicKeySpkiB64, 'base64url');
+  const recipientPublicKey = crypto.createPublicKey({
+    key: recipientPubDer,
+    type: 'spki',
+    format: 'der',
+  });
+  if (recipientPublicKey.asymmetricKeyType !== 'x25519') {
+    throw new Error('Recipient pairing delivery key must be X25519.');
+  }
+
+  const sender = crypto.generateKeyPairSync('x25519');
+  const senderPublicKeySpkiB64 = Buffer.from(
+    sender.publicKey.export({ type: 'spki', format: 'der' }),
+  ).toString('base64url');
+
+  const sharedSecret = crypto.diffieHellman({
+    privateKey: sender.privateKey,
+    publicKey: recipientPublicKey,
+  });
+
+  const salt = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const aad = buildPairingSealAad(context);
+  const aesKey = deriveSealAesKey(sharedSecret, salt, aad, serverSecret);
+
+  const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+  cipher.setAAD(aad);
+  const plaintext = Buffer.from(JSON.stringify({ deviceCredential: rawCredential }), 'utf-8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+
+  // Zero sensitive ephemeral buffers after sealing
+  sharedSecret.fill(0);
+  aesKey.fill(0);
+  plaintext.fill(0);
+
+  return {
+    algorithm: 'X25519-HKDF-SHA256-AES-256-GCM',
+    senderPublicKey: senderPublicKeySpkiB64,
+    salt: salt.toString('base64url'),
+    iv: iv.toString('base64url'),
+    ciphertext: ciphertext.toString('base64url'),
+    authTag: authTag.toString('base64url'),
+  };
+}
+
+/**
+ * Unseals a cross-instance credential envelope using the holding socket's
+ * ephemeral X25519 private key. Returns null on any integrity, context, or
+ * key verification failure (fail closed).
+ */
+export function unsealDeviceCredential(
+  envelope: SealedCredentialEnvelope,
+  recipientPrivateKey: crypto.KeyObject,
+  context: PairingSealContext,
+  serverSecret: string,
+): string | null {
+  if (
+    !envelope ||
+    envelope.algorithm !== 'X25519-HKDF-SHA256-AES-256-GCM' ||
+    !envelope.senderPublicKey ||
+    !envelope.salt ||
+    !envelope.iv ||
+    !envelope.ciphertext ||
+    !envelope.authTag ||
+    !serverSecret
+  ) {
+    return null;
+  }
+
+  try {
+    if (recipientPrivateKey.asymmetricKeyType !== 'x25519') {
+      return null;
+    }
+    const senderPublicKey = crypto.createPublicKey({
+      key: Buffer.from(envelope.senderPublicKey, 'base64url'),
+      type: 'spki',
+      format: 'der',
+    });
+    if (senderPublicKey.asymmetricKeyType !== 'x25519') {
+      return null;
+    }
+
+    const salt = Buffer.from(envelope.salt, 'base64url');
+    const iv = Buffer.from(envelope.iv, 'base64url');
+    const ciphertext = Buffer.from(envelope.ciphertext, 'base64url');
+    const authTag = Buffer.from(envelope.authTag, 'base64url');
+    if (salt.length !== 32 || iv.length !== 12 || authTag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
+
+    const sharedSecret = crypto.diffieHellman({
+      privateKey: recipientPrivateKey,
+      publicKey: senderPublicKey,
+    });
+    const aad = buildPairingSealAad(context);
+    const aesKey = deriveSealAesKey(sharedSecret, salt, aad, serverSecret);
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', aesKey, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(authTag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+
+    sharedSecret.fill(0);
+    aesKey.fill(0);
+
+    const parsed = JSON.parse(plaintext.toString('utf-8')) as { deviceCredential?: unknown };
+    plaintext.fill(0);
+
+    if (
+      typeof parsed.deviceCredential !== 'string' ||
+      !parsed.deviceCredential.startsWith('evo_dev_') ||
+      parsed.deviceCredential.length < 32
+    ) {
+      return null;
+    }
+    return parsed.deviceCredential;
+  } catch {
+    return null;
+  }
 }
